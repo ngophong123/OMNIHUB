@@ -1,0 +1,308 @@
+import { EventEmitter } from 'node:events';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+
+type DevAllModule = {
+  buildServiceEnv: (
+    serviceName: string,
+    baseEnv?: Record<string, string | undefined>,
+    options?: { webPort?: number },
+  ) => Record<string, string | undefined>;
+  inspectPendingMigrationsSql: (dir: string, pendingNames: string[]) => { migration: string; rule: string }[];
+  parseComposePublishedPort: (output: string) => { host: string; port: number } | null;
+  parseDotEnv: (content: string) => Record<string, string>;
+  parseMigrationStatus: (stdout: string, stderr?: string) => { status: string; pending: string[] };
+  runPreparationPhase: (deps: Record<string, unknown>) => Promise<void>;
+  stopManagedServices: (
+    services: { name: string; child: unknown }[],
+    options?: Record<string, unknown>,
+  ) => Promise<void>;
+  verifyLocalDatabaseTarget: (opts: {
+    databaseUrl?: string;
+    expectedPort?: number;
+    expectedDb?: string;
+  }) => { host: string; port: number; database: string };
+  verifyRequiredPortsFree: (
+    ports: { name: string; port: number }[],
+    options?: Record<string, unknown>,
+  ) => Promise<void>;
+  waitForServiceReadiness: (options: Record<string, unknown>) => Promise<void>;
+};
+
+const devAllModuleId = ['..', '..', 'scripts', 'dev-all.mjs'].join('/');
+const {
+  buildServiceEnv,
+  inspectPendingMigrationsSql,
+  parseComposePublishedPort,
+  parseDotEnv,
+  parseMigrationStatus,
+  runPreparationPhase,
+  stopManagedServices,
+  verifyLocalDatabaseTarget,
+  verifyRequiredPortsFree,
+  waitForServiceReadiness,
+} = (await import(devAllModuleId)) as DevAllModule;
+
+function makePreparedDeps(overrides: Record<string, unknown> = {}) {
+  const order: string[] = [];
+  const deps = {
+    env: { DATABASE_URL: 'postgresql://omnihub:local_only_change_me@localhost:5432/omnihub?schema=public' },
+    log: vi.fn(),
+    errorLog: vi.fn(),
+    infraTimeoutMs: 2_000,
+    pollIntervalMs: 10,
+    sleep: async () => undefined,
+    checkDockerDaemon: vi.fn(() => {
+      order.push('docker');
+      return '29.1.2';
+    }),
+    startInfrastructure: vi.fn(async () => {
+      order.push('infra:up');
+    }),
+    resolveComposeContainerId: vi.fn((svc: string) => `container-${svc}`),
+    getContainerState: vi.fn(() => ({ status: 'running', health: 'healthy' })),
+    probePostgres: vi.fn(() => {
+      order.push('probe:postgres');
+      return true;
+    }),
+    probeRedis: vi.fn(() => {
+      order.push('probe:redis');
+      return true;
+    }),
+    getPublishedPostgresPort: vi.fn(() => {
+      order.push('port:postgres');
+      return { host: '127.0.0.1', port: 5432 };
+    }),
+    generatePrismaClient: vi.fn(async () => {
+      order.push('db:generate');
+    }),
+    checkPrismaMigrationStatus: vi.fn(() => {
+      order.push('migrate:status');
+      return { status: 0, stdout: 'Database schema is up to date!\n', stderr: '' };
+    }),
+    inspectPendingMigrations: vi.fn(() => {
+      order.push('migrate:inspect');
+      return [];
+    }),
+    deployMigrations: vi.fn(async () => {
+      order.push('db:migrate');
+    }),
+    buildContracts: vi.fn(async () => {
+      order.push('contracts:build');
+    }),
+    checkPorts: vi.fn(async () => {
+      order.push('ports:check');
+    }),
+    ...overrides,
+  };
+  return { deps, order };
+}
+
+describe('dev:all startup orchestration (scripts/dev-all.mjs)', () => {
+  it('parses .env and compose ports cleanly without exposing credentials', () => {
+    const env = parseDotEnv('# comment\nDATABASE_URL="postgresql://u:secret@localhost:5432/omnihub"\nPORT=4000\n');
+    expect(env.PORT).toBe('4000');
+    expect(env.DATABASE_URL).toContain('localhost:5432/omnihub');
+
+    expect(parseComposePublishedPort('127.0.0.1:5432\n')).toEqual({ host: '127.0.0.1', port: 5432 });
+    expect(parseComposePublishedPort('[::1]:5432')).toEqual({ host: '::1', port: 5432 });
+    expect(parseComposePublishedPort('')).toBeNull();
+  });
+
+  it('verifies local Docker database target and blocks remote, staging, or mismatched targets', () => {
+    expect(
+      verifyLocalDatabaseTarget({
+        databaseUrl: 'postgresql://omnihub:pw@localhost:5432/omnihub?schema=public',
+        expectedPort: 5432,
+        expectedDb: 'omnihub',
+      }),
+    ).toEqual({ host: 'localhost', port: 5432, database: 'omnihub' });
+
+    expect(() =>
+      verifyLocalDatabaseTarget({
+        databaseUrl: 'postgresql://omnihub:pw@db.prod.example:5432/omnihub',
+        expectedPort: 5432,
+        expectedDb: 'omnihub',
+      }),
+    ).toThrow(/non-local database host/i);
+
+    expect(() =>
+      verifyLocalDatabaseTarget({
+        databaseUrl: 'postgresql://omnihub:pw@localhost:5432/omnihub_staging',
+        expectedPort: 5432,
+        expectedDb: 'omnihub',
+      }),
+    ).toThrow(/Refusing to run migrations/i);
+
+    expect(() =>
+      verifyLocalDatabaseTarget({
+        databaseUrl: 'postgresql://omnihub:pw@localhost:5433/omnihub',
+        expectedPort: 5432,
+        expectedDb: 'omnihub',
+      }),
+    ).toThrow(/port mismatch/i);
+  });
+
+  it('parses prisma migrate status and blocks pending migrations containing destructive SQL', () => {
+    expect(parseMigrationStatus('Database schema is up to date!\n')).toEqual({
+      status: 'up_to_date',
+      pending: [],
+    });
+
+    expect(
+      parseMigrationStatus(
+        'Following migration have not yet been applied:\n202611280001_financial_security_hardening\n\nTo apply the migrations, run prisma migrate deploy.\n',
+      ),
+    ).toEqual({
+      status: 'pending',
+      pending: ['202611280001_financial_security_hardening'],
+    });
+
+    expect(parseMigrationStatus('Following migrations have failed:\n202611280001_bad\n')).toEqual({
+      status: 'failed',
+      pending: [],
+    });
+
+    const dir = mkdtempSync(path.join(tmpdir(), 'omnihub-mig-sql-'));
+    try {
+      mkdirSync(path.join(dir, '202611280001_safe'));
+      writeFileSync(
+        path.join(dir, '202611280001_safe', 'migration.sql'),
+        '-- DROP TABLE ignored in comment\nALTER TABLE "Outbox" ADD COLUMN IF NOT EXISTS "attempts" INT NOT NULL DEFAULT 0;\n',
+      );
+      expect(inspectPendingMigrationsSql(dir, ['202611280001_safe'])).toEqual([]);
+
+      mkdirSync(path.join(dir, '202611280002_destructive'));
+      writeFileSync(
+        path.join(dir, '202611280002_destructive', 'migration.sql'),
+        'DROP TABLE "Order";\n',
+      );
+      expect(inspectPendingMigrationsSql(dir, ['202611280002_destructive'])).toEqual([
+        { migration: '202611280002_destructive', rule: 'DROP TABLE' },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('polls container health until healthy and fails immediately on unhealthy containers', async () => {
+    const states = [
+      { status: 'running', health: 'starting' },
+      { status: 'running', health: 'healthy' },
+    ];
+    let idx = 0;
+    const probe = vi.fn(() => true);
+    await waitForServiceReadiness({
+      service: 'postgres',
+      label: 'PostgreSQL',
+      getContainerState: () => states[Math.min(idx++, states.length - 1)]!,
+      runActiveProbe: probe,
+      timeoutMs: 1_000,
+      intervalMs: 5,
+      log: vi.fn(),
+      sleep: async () => undefined,
+    });
+    expect(probe).toHaveBeenCalledTimes(1);
+
+    await expect(
+      waitForServiceReadiness({
+        service: 'redis',
+        label: 'Redis',
+        getContainerState: () => ({ status: 'running', health: 'unhealthy' }),
+        runActiveProbe: () => false,
+        timeoutMs: 1_000,
+        intervalMs: 5,
+        log: vi.fn(),
+        sleep: async () => undefined,
+      }),
+    ).rejects.toThrow(/unhealthy/i);
+  });
+
+  it('executes full preparation in strict order and fails fast without continuing on error', async () => {
+    const { deps, order } = makePreparedDeps({
+      checkPrismaMigrationStatus: vi.fn(() => {
+        order.push('migrate:status');
+        return {
+          status: 1,
+          stdout: 'Following migration has not yet been applied:\n202611280001_financial_security_hardening\n',
+          stderr: '',
+        };
+      }),
+    });
+
+    await runPreparationPhase(deps);
+    expect(order).toEqual([
+      'docker',
+      'infra:up',
+      'probe:postgres',
+      'probe:redis',
+      'port:postgres',
+      'db:generate',
+      'migrate:status',
+      'migrate:inspect',
+      'db:migrate',
+      'contracts:build',
+      'ports:check',
+    ]);
+
+    // Fail-fast when Docker is unavailable: never runs infra, prisma, contracts, or ports
+    const failCase = makePreparedDeps({
+      checkDockerDaemon: vi.fn(() => {
+        throw new Error('Docker daemon is not reachable.');
+      }),
+    });
+    await expect(runPreparationPhase(failCase.deps)).rejects.toThrow(/Docker daemon is not reachable/);
+    expect(failCase.deps.startInfrastructure).not.toHaveBeenCalled();
+    expect(failCase.deps.generatePrismaClient).not.toHaveBeenCalled();
+    expect(failCase.deps.deployMigrations).not.toHaveBeenCalled();
+    expect(failCase.deps.buildContracts).not.toHaveBeenCalled();
+    expect(failCase.deps.checkPorts).not.toHaveBeenCalled();
+  });
+
+  it('reports port conflicts with PID/process name and targets only spawned child PID trees on shutdown', async () => {
+    await expect(
+      verifyRequiredPortsFree([{ name: 'api', port: 4000 }], {
+        checkInUse: async () => true,
+        lookupOwner: () => ({ pid: 12345, processName: 'node' }),
+        log: vi.fn(),
+      }),
+    ).rejects.toThrow(/port 4000 \(api\) is held by PID 12345 \(node\)/);
+
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: 9876,
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      stdout: { destroy: vi.fn() },
+      stderr: { destroy: vi.fn() },
+    });
+    const terminate = vi.fn((_pid: number, opts: { force?: boolean }) => {
+      if (!opts.force) {
+        fakeChild.exitCode = 0;
+        fakeChild.emit('exit', 0, null);
+      }
+    });
+
+    await stopManagedServices([{ name: 'api', child: fakeChild }], {
+      graceMs: 200,
+      platform: 'win32',
+      terminate,
+      log: vi.fn(),
+    });
+    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(terminate).toHaveBeenCalledWith(9876, { force: false, platform: 'win32' });
+  });
+
+  it('pins web PORT to 3000 so API PORT=4000 does not hijack Next.js', () => {
+    const baseEnv = { PATH: 'C:\\Windows', PORT: '4000' };
+    expect(buildServiceEnv('web', baseEnv, { webPort: 3000 })).toEqual({
+      PATH: 'C:\\Windows',
+      PORT: '3000',
+    });
+    expect(buildServiceEnv('api', baseEnv, { webPort: 3000 })).toEqual({
+      PATH: 'C:\\Windows',
+      PORT: '4000',
+    });
+  });
+});
