@@ -122,7 +122,7 @@ describe('dev:all startup orchestration (scripts/dev-all.mjs)', () => {
 
     expect(() =>
       verifyLocalDatabaseTarget({
-        databaseUrl: 'postgresql://omnihub:pw@db.prod.example:5432/omnihub',
+        databaseUrl: 'postgresql://db.prod.example:5432/omnihub',
         expectedPort: 5432,
         expectedDb: 'omnihub',
       }),
