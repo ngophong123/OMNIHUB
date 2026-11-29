@@ -79,7 +79,7 @@ pnpm --filter @omnihub/contracts build
 pnpm dev      # Terminal 1: Web (http://localhost:3000) + API (http://127.0.0.1:4000)
 pnpm worker   # Terminal 2: PostgreSQL Outbox -> Redis Pub/Sub worker
 
-# Or after first-time setup, start Postgres, Redis, Web, API, and Worker in one command:
+# Or start everything in one command (verifies Docker, starts Postgres & Redis, generates Prisma Client, applies pending migrations, builds contracts, then launches API, Web, and Worker; Ctrl+C stops app processes while keeping containers running):
 pnpm dev:all
 ```
 
