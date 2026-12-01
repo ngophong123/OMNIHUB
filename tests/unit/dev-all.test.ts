@@ -10,6 +10,12 @@ type DevAllModule = {
     baseEnv?: Record<string, string | undefined>,
     options?: { apiPort?: number; webPort?: number },
   ) => Record<string, string | undefined>;
+  createStreamLinePrefixer: (
+    name: string,
+    targetStream: { write: (s: string) => void },
+    recentErr: string[] | null,
+    onLine?: (line: string) => void,
+  ) => { write: (chunk: string | Buffer) => void; flush: () => void };
   detectFatalServiceLine: (serviceName: string, line: string) => string | null;
   inspectPendingMigrationsSql: (dir: string, pendingNames: string[]) => { migration: string; rule: string }[];
   isValidApiHealthResponse: (
@@ -23,6 +29,7 @@ type DevAllModule = {
   parseComposePublishedPort: (output: string) => { host: string; port: number } | null;
   parseDotEnv: (content: string) => Record<string, string>;
   parseMigrationStatus: (stdout: string, stderr?: string) => { status: string; pending: string[] };
+  resolveDevPorts: (env?: Record<string, string | undefined>) => { apiPort: number; webPort: number };
   runPreparationPhase: (deps: Record<string, unknown>) => Promise<void>;
   stopManagedServices: (
     services: { name: string; child: unknown }[],
@@ -48,6 +55,7 @@ type DevAllModule = {
 const devAllModuleId = ['..', '..', 'scripts', 'dev-all.mjs'].join('/');
 const {
   buildServiceEnv,
+  createStreamLinePrefixer,
   detectFatalServiceLine,
   inspectPendingMigrationsSql,
   isValidApiHealthResponse,
@@ -55,6 +63,7 @@ const {
   parseComposePublishedPort,
   parseDotEnv,
   parseMigrationStatus,
+  resolveDevPorts,
   runPreparationPhase,
   stopManagedServices,
   verifyLocalDatabaseTarget,
@@ -312,35 +321,82 @@ describe('dev:all startup orchestration (scripts/dev-all.mjs)', () => {
     expect(terminate).toHaveBeenCalledWith(9876, { force: false, platform: 'win32' });
   });
 
-  it('isolates PORT per service so API PORT=4000 never hijacks Next.js web', () => {
-    const baseEnv = { PATH: 'C:\\Windows', PORT: '4000' };
-    expect(buildServiceEnv('web', baseEnv, { apiPort: 4000, webPort: 3000 })).toEqual({
-      PATH: 'C:\\Windows',
-      PORT: '3000',
-    });
-    expect(buildServiceEnv('api', baseEnv, { apiPort: 4000, webPort: 3000 })).toEqual({
-      PATH: 'C:\\Windows',
-      PORT: '4000',
-    });
-    expect(buildServiceEnv('worker', baseEnv, { apiPort: 4000, webPort: 3000 })).toEqual({
-      PATH: 'C:\\Windows',
-    });
+  it('resolves ports with API_PORT precedence, fixed Web port 3000, and fail-fast validation', () => {
+    // Fallback defaults: API=4000, Web=3000
+    expect(resolveDevPorts({})).toEqual({ apiPort: 4000, webPort: 3000 });
+    // Explicit WEB_PORT=3000 matches pinned --port 3000
+    expect(resolveDevPorts({ WEB_PORT: '3000' })).toEqual({ apiPort: 4000, webPort: 3000 });
+    // API_PORT takes precedence over PORT
+    expect(resolveDevPorts({ PORT: '4000', API_PORT: '4100' })).toEqual({ apiPort: 4100, webPort: 3000 });
+    // Falls back to PORT when API_PORT is unset
+    expect(resolveDevPorts({ PORT: '4200' })).toEqual({ apiPort: 4200, webPort: 3000 });
+
+    // Non-3000 WEB_PORT fails fast instead of silently colliding with --port 3000
+    expect(() => resolveDevPorts({ WEB_PORT: '3001' })).toThrow(/Invalid WEB_PORT="3001"/);
+    expect(() => resolveDevPorts({ WEB_PORT: '' })).toThrow(/Invalid WEB_PORT=""/);
+    expect(() => resolveDevPorts({ WEB_PORT: 'abc' })).toThrow(/Invalid WEB_PORT="abc"/);
+
+    // Invalid API_PORT / PORT values are rejected fail-fast
+    for (const bad of ['', '   ', 'NaN', 'abc', '-1', '0', '65536', '4000.5']) {
+      expect(() => resolveDevPorts({ API_PORT: bad })).toThrow(/Invalid API_PORT/);
+    }
+    expect(() => resolveDevPorts({ PORT: '0' })).toThrow(/Invalid PORT="0"/);
+
+    // API port colliding with fixed Web port 3000 is rejected
+    expect(() => resolveDevPorts({ API_PORT: '3000' })).toThrow(/cannot equal fixed Web port 3000/);
+    expect(() => resolveDevPorts({ PORT: '3000' })).toThrow(/cannot equal fixed Web port 3000/);
   });
 
-  it('validates NestJS API /health and /ready JSON payloads and rejects Next.js HTML responses', async () => {
+  it('isolates service env without mutating parent env while preserving worker DATABASE_URL and REDIS_URL', () => {
+    const baseEnv = {
+      PATH: 'C:\\Windows',
+      PORT: '4000',
+      DATABASE_URL: 'postgresql://omnihub:local_only_change_me@localhost:5432/omnihub',
+      REDIS_URL: 'redis://localhost:6379',
+    };
+    const snapshot = { ...baseEnv };
+
+    expect(buildServiceEnv('web', baseEnv, { apiPort: 4100, webPort: 3000 })).toEqual({
+      ...snapshot,
+      PORT: '3000',
+    });
+    expect(buildServiceEnv('api', baseEnv, { apiPort: 4100, webPort: 3000 })).toEqual({
+      ...snapshot,
+      PORT: '4100',
+    });
+
+    const workerEnv = buildServiceEnv('worker', baseEnv, { apiPort: 4100, webPort: 3000 });
+    expect(workerEnv.PORT).toBeUndefined();
+    expect(workerEnv.DATABASE_URL).toBe(snapshot.DATABASE_URL);
+    expect(workerEnv.REDIS_URL).toBe(snapshot.REDIS_URL);
+
+    // Parent env object must never be mutated
+    expect(baseEnv).toEqual(snapshot);
+  });
+
+  it('validates NestJS API /health and /ready JSON payloads, rejects malformed/HTML responses, and retries ECONNREFUSED', async () => {
     const jsonHeaders = { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'application/json; charset=utf-8' : null) };
     const htmlHeaders = { get: (k: string) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : null) };
+    const missingHeaders = { get: () => null };
 
+    // Valid /health and /ready
     expect(isValidApiHealthResponse({ status: 200, headers: jsonHeaders }, '{"status":"ok"}')).toBe(true);
-    expect(isValidApiHealthResponse({ status: 200, headers: htmlHeaders }, '<!DOCTYPE html><html></html>')).toBe(false);
-    expect(isValidApiHealthResponse({ status: 404, headers: htmlHeaders }, 'Not Found')).toBe(false);
-
     expect(
       isValidApiReadyResponse({ status: 200, headers: jsonHeaders }, '{"database":"ok","redis":"ok","realtime":"ok"}'),
     ).toBe(true);
-    expect(isValidApiReadyResponse({ status: 200, headers: jsonHeaders }, '{"database":"ok"}')).toBe(false);
 
-    // Rejects HTTP 200 HTML from a non-API server instead of treating /health as ready
+    // Reject HTML 200, 404, invalid JSON, empty body, missing Content-Type, missing fields
+    expect(isValidApiHealthResponse({ status: 200, headers: htmlHeaders }, '<!DOCTYPE html><html></html>')).toBe(false);
+    expect(isValidApiHealthResponse({ status: 404, headers: htmlHeaders }, 'Not Found')).toBe(false);
+    expect(isValidApiHealthResponse({ status: 200, headers: jsonHeaders }, '{invalid-json')).toBe(false);
+    expect(isValidApiHealthResponse({ status: 200, headers: jsonHeaders }, '')).toBe(false);
+    expect(isValidApiHealthResponse({ status: 200, headers: missingHeaders }, '{"status":"ok"}')).toBe(false);
+    expect(isValidApiReadyResponse({ status: 200, headers: jsonHeaders }, '{"database":"ok"}')).toBe(false);
+    expect(isValidApiReadyResponse({ status: 200, headers: jsonHeaders }, '{broken')).toBe(false);
+    expect(isValidApiReadyResponse({ status: 200, headers: jsonHeaders }, '')).toBe(false);
+    expect(isValidApiReadyResponse({ status: 200, headers: missingHeaders }, '{"database":"ok","redis":"ok","realtime":"ok"}')).toBe(false);
+
+    // Rejects HTTP 200 HTML from Next.js instead of treating /health as ready
     await expect(
       waitForHttpEndpoint('http://127.0.0.1:4000/health', [{ name: 'api', recentErr: [] }], {
         timeoutMs: 30,
@@ -354,9 +410,32 @@ describe('dev:all startup orchestration (scripts/dev-all.mjs)', () => {
         }),
       }),
     ).rejects.toThrow(/unexpected response/i);
+
+    // Retries transient connection refused errors and succeeds once API responds with valid JSON
+    let attempts = 0;
+    await waitForHttpEndpoint('http://127.0.0.1:4000/health', [{ name: 'api', recentErr: [] }], {
+      timeoutMs: 1_000,
+      intervalMs: 5,
+      sleep: async () => undefined,
+      validateResponse: isValidApiHealthResponse,
+      fetchImpl: async () => {
+        attempts++;
+        if (attempts < 3) {
+          const err = new Error('connect ECONNREFUSED 127.0.0.1:4000');
+          err.name = 'TypeError';
+          throw err;
+        }
+        return {
+          status: 200,
+          headers: jsonHeaders,
+          text: async () => '{"status":"ok"}',
+        };
+      },
+    });
+    expect(attempts).toBe(3);
   });
 
-  it('fails fast when API logs fatal startup error even if tsx watch has not exited', async () => {
+  it('detects API_START_FAILED and EADDRINUSE across split chunks, keeps stdout/stderr isolated, and flushes trailing lines', async () => {
     const fatalLine = '{"level":"fatal","service":"omnihub-api","code":"API_START_FAILED","component":"bootstrap"}';
     const detected = detectFatalServiceLine('api', fatalLine);
     expect(detected).toContain('API_START_FAILED');
@@ -365,17 +444,55 @@ describe('dev:all startup orchestration (scripts/dev-all.mjs)', () => {
     );
     expect(detectFatalServiceLine('web', fatalLine)).toBeNull();
 
+    // Split-chunk API_START_FAILED across two chunks on stdout + independent stderr buffer
+    const outWritten: string[] = [];
+    const errWritten: string[] = [];
+    const recentErr: string[] = [];
+    const detectedErrors: string[] = [];
+    const onLine = (line: string) => {
+      const f = detectFatalServiceLine('api', line);
+      if (f) detectedErrors.push(f);
+    };
+
+    const stdoutPrefixer = createStreamLinePrefixer('api', { write: s => outWritten.push(s) }, null, onLine);
+    const stderrPrefixer = createStreamLinePrefixer('api', { write: s => errWritten.push(s) }, recentErr, onLine);
+
+    stdoutPrefixer.write('{"level":"fatal","code":"API_START_');
+    stderrPrefixer.write('Error: listen EADDRINUSE: address already ');
+    // Neither stream has finished a line yet; buffers must stay isolated
+    expect(outWritten).toEqual([]);
+    expect(errWritten).toEqual([]);
+    expect(detectedErrors).toEqual([]);
+
+    stdoutPrefixer.write('FAILED"}\n');
+    expect(outWritten).toEqual(['[api] {"level":"fatal","code":"API_START_FAILED"}\n']);
+    expect(detectedErrors).toHaveLength(1);
+    expect(detectedErrors[0]).toContain('API_START_FAILED');
+
+    // Final trailing line without newline must be emitted and inspected on flush() without duplicates
+    stderrPrefixer.write('in use 127.0.0.1:4000');
+    expect(errWritten).toEqual([]);
+    stderrPrefixer.flush();
+    stderrPrefixer.flush(); // second flush must be a no-op (no duplicate)
+    expect(errWritten).toEqual(['[api] Error: listen EADDRINUSE: address already in use 127.0.0.1:4000\n']);
+    expect(recentErr).toEqual(['Error: listen EADDRINUSE: address already in use 127.0.0.1:4000']);
+    expect(detectedErrors).toHaveLength(2);
+    expect(detectedErrors[1]).toContain('EADDRINUSE');
+
+    // waitForHttpEndpoint aborts immediately on fatalError without calling fetch
+    const fetchSpy = vi.fn();
     await expect(
       waitForHttpEndpoint(
         'http://127.0.0.1:4000/health',
-        [{ name: 'api', fatalError: detected, recentErr: [] }],
+        [{ name: 'api', fatalError: detectedErrors[0], recentErr: [] }],
         {
           timeoutMs: 5_000,
           intervalMs: 10,
           sleep: async () => undefined,
-          fetchImpl: vi.fn(),
+          fetchImpl: fetchSpy,
         },
       ),
     ).rejects.toThrow(/API_START_FAILED/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
