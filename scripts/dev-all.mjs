@@ -337,7 +337,7 @@ export async function verifyRequiredPortsFree(
   log('[ports] Required ports are available.');
 }
 
-export function prefixStreamChunk(name, chunk, targetStream, recentErr) {
+export function prefixStreamChunk(name, chunk, targetStream, recentErr, onLine) {
   const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
   for (const line of text.split(/\r?\n/)) {
     if (line.length === 0) continue;
@@ -346,7 +346,16 @@ export function prefixStreamChunk(name, chunk, targetStream, recentErr) {
       recentErr.push(line);
       if (recentErr.length > 8) recentErr.shift();
     }
+    if (onLine) onLine(line);
   }
+}
+
+export function detectFatalServiceLine(serviceName, line) {
+  if (serviceName !== 'api') return null;
+  if (/"code"\s*:\s*"API_START_FAILED"/.test(line) || /\blisten\s+EADDRINUSE\b/i.test(line)) {
+    return `${serviceName} reported fatal startup error: ${line.trim()}`;
+  }
+  return null;
 }
 
 export function terminateProcessTree(pid, { force = false, platform = process.platform, runner = runSyncCommand } = {}) {
@@ -406,13 +415,50 @@ export async function stopManagedServices(
   );
 }
 
-export async function waitForHttpEndpoint(url, services, { timeoutMs = DEFAULT_APP_READY_TIMEOUT_MS, intervalMs = 500, fetchImpl = globalThis.fetch, sleep = delay } = {}) {
+export function isValidApiHealthResponse(response, bodyText) {
+  if (!response || response.status !== 200) return false;
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  if (!/application\/json/i.test(contentType)) return false;
+  try {
+    const data = JSON.parse(bodyText);
+    return data?.status === 'ok';
+  } catch {
+    return false;
+  }
+}
+
+export function isValidApiReadyResponse(response, bodyText) {
+  if (!response || response.status !== 200) return false;
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  if (!/application\/json/i.test(contentType)) return false;
+  try {
+    const data = JSON.parse(bodyText);
+    return data?.database === 'ok' && data?.redis === 'ok' && data?.realtime === 'ok';
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForHttpEndpoint(
+  url,
+  services,
+  {
+    timeoutMs = DEFAULT_APP_READY_TIMEOUT_MS,
+    intervalMs = 500,
+    fetchImpl = globalThis.fetch,
+    sleep = delay,
+    validateResponse,
+  } = {},
+) {
   const deadline = Date.now() + timeoutMs;
   let lastStatus;
   let lastError;
 
   while (Date.now() <= deadline) {
     for (const svc of services) {
+      if (svc.fatalError) {
+        throw new Error(svc.fatalError);
+      }
       if (svc.exitInfo) {
         const tail = svc.recentErr.length ? ` stderr=[${svc.recentErr.join(' | ')}]` : '';
         throw new Error(`${svc.exitInfo}${tail}`);
@@ -421,7 +467,13 @@ export async function waitForHttpEndpoint(url, services, { timeoutMs = DEFAULT_A
     try {
       const response = await fetchImpl(url, { signal: globalThis.AbortSignal.timeout(2_500) });
       lastStatus = response.status;
-      if (response.status === 200) return;
+      if (validateResponse) {
+        const bodyText = await response.text();
+        if (validateResponse(response, bodyText)) return;
+        lastError = `unexpected response (status=${response.status}, contentType=${response.headers?.get?.('content-type') ?? 'none'})`;
+      } else if (response.status === 200) {
+        return;
+      }
     } catch (error) {
       lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
     }
@@ -434,11 +486,16 @@ export async function waitForHttpEndpoint(url, services, { timeoutMs = DEFAULT_A
   );
 }
 
-export function buildServiceEnv(serviceName, baseEnv = process.env, { webPort = 3000 } = {}) {
+export function buildServiceEnv(serviceName, baseEnv = process.env, { apiPort = 4000, webPort = 3000 } = {}) {
+  const isolated = { ...baseEnv };
   if (serviceName === 'web') {
-    return { ...baseEnv, PORT: String(webPort) };
+    return { ...isolated, PORT: String(webPort) };
   }
-  return { ...baseEnv };
+  if (serviceName === 'api') {
+    return { ...isolated, PORT: String(apiPort) };
+  }
+  delete isolated.PORT;
+  return isolated;
 }
 
 export function createDefaultDeps({
@@ -449,8 +506,8 @@ export function createDefaultDeps({
 } = {}) {
   const pnpm = pnpmExecutable(platform);
   const shellForPnpm = platform === 'win32';
-  const apiPort = Number(env.PORT ?? 4000);
-  const webPort = 3000;
+  const apiPort = Number(env.API_PORT ?? env.PORT ?? 4000);
+  const webPort = Number(env.WEB_PORT ?? 3000);
 
   return {
     rootDir,
@@ -581,14 +638,20 @@ export function createDefaultDeps({
       return specs.map(spec => {
         const child = spawn(pnpm, spec.args, {
           cwd: rootDir,
-          env: buildServiceEnv(spec.name, baseEnv, { webPort }),
+          env: buildServiceEnv(spec.name, baseEnv, { apiPort, webPort }),
           shell: shellForPnpm,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: platform !== 'win32',
         });
-        const managed = { name: spec.name, child, exitInfo: null, exitCode: null, signal: null, recentErr: [] };
-        child.stdout?.on('data', chunk => prefixStreamChunk(spec.name, chunk, process.stdout, null));
-        child.stderr?.on('data', chunk => prefixStreamChunk(spec.name, chunk, process.stderr, managed.recentErr));
+        const managed = { name: spec.name, child, exitInfo: null, fatalError: null, exitCode: null, signal: null, recentErr: [] };
+        const checkFatalLine = line => {
+          if (!managed.fatalError) {
+            const fatal = detectFatalServiceLine(spec.name, line);
+            if (fatal) managed.fatalError = fatal;
+          }
+        };
+        child.stdout?.on('data', chunk => prefixStreamChunk(spec.name, chunk, process.stdout, null, checkFatalLine));
+        child.stderr?.on('data', chunk => prefixStreamChunk(spec.name, chunk, process.stderr, managed.recentErr, checkFatalLine));
         child.on('exit', (code, signal) => {
           managed.exitCode = code;
           managed.signal = signal;
@@ -601,9 +664,9 @@ export function createDefaultDeps({
       const apiBase = `http://127.0.0.1:${apiPort}`;
       const webBase = `http://127.0.0.1:${webPort}`;
       console.log(`[ready] Waiting for ${apiBase}/health...`);
-      await waitForHttpEndpoint(`${apiBase}/health`, services);
+      await waitForHttpEndpoint(`${apiBase}/health`, services, { validateResponse: isValidApiHealthResponse });
       console.log(`[ready] Waiting for ${apiBase}/ready...`);
-      await waitForHttpEndpoint(`${apiBase}/ready`, services);
+      await waitForHttpEndpoint(`${apiBase}/ready`, services, { validateResponse: isValidApiReadyResponse });
       console.log(`[ready] Waiting for ${webBase}...`);
       await waitForHttpEndpoint(webBase, services);
       console.log(`[ready] OMNIHUB is ready: Web=${webBase} | API=${apiBase} | Outbox Worker running. Press Ctrl+C to stop app processes (PostgreSQL & Redis stay running).`);
