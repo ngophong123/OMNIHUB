@@ -546,10 +546,18 @@ test('auth boundary and inventory: rejects wrong-store login and records stock a
   await page.getByRole('button', { name: /Kho nguyên liệu/ }).click();
   await expect(page.getByRole('heading', { name: 'Kho nguyên liệu', exact: true })).toBeVisible();
 
+  const parseViQuantity = (raw: string | null | undefined): number => {
+    const trimmed = raw?.trim() ?? '';
+    const match = trimmed.match(/^(-?\d{1,3}(?:\.\d{3})*(?:,\d+)?|-?\d+(?:,\d+)?)(?:\s+\S+)?$/);
+    if (!match || !match[1]) return Number.NaN;
+    return Number(match[1].replace(/\./g, '').replace(',', '.'));
+  };
+
   const stockTable = page.locator('table').first();
   await expect(stockTable).toContainText('Cà phê');
   const coffeeRow = stockTable.locator('tbody tr', { hasText: 'Cà phê' });
-  const initialAvailable = Number((await coffeeRow.locator('td').nth(4).textContent())?.trim());
+  const initialAvailable = parseViQuantity(await coffeeRow.locator('td').nth(4).textContent());
+  expect(initialAvailable).not.toBeNaN();
 
   const form = page.locator('.adjustForm');
   const reason = `E2E restock ${crypto.randomUUID().slice(0, 8)}`;
@@ -561,7 +569,7 @@ test('auth boundary and inventory: rejects wrong-store login and records stock a
   expect((await adjusted).status()).toBe(201);
 
   await expect(page.getByRole('status')).toContainText('Đã ghi nhận trên máy chủ.');
-  await expect.poll(async () => Number((await coffeeRow.locator('td').nth(4).textContent())?.trim())).toBeCloseTo(initialAvailable + 50, 3);
+  await expect.poll(async () => parseViQuantity(await coffeeRow.locator('td').nth(4).textContent())).toBeCloseTo(initialAvailable + 50, 3);
   const ledgerTable = page.locator('table').nth(1);
   await expect(ledgerTable.locator('tbody tr').first()).toContainText('Cà phê');
   await expect(ledgerTable.locator('tbody tr').first()).toContainText(/50(?:\.000)?/);

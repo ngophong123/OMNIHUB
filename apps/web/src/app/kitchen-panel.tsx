@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { io, type Socket } from 'socket.io-client';
 import { enqueueKitchenCommand, getKitchenDeviceId, pruneKitchenCommands, readKitchenCommands, readKitchenSnapshot, recoverKitchenCommands, reviewKitchenCommand, saveKitchenSnapshot, updateKitchenCommand, type KitchenOrderSnapshot, type KitchenScope, type OfflineAction, type OfflineKitchenCommand } from './kitchen-offline';
+import { formatDateTime } from '../lib/format';
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 type Identity = { userId: string; tenantId: string; storeId: string; role: string };
@@ -151,10 +152,10 @@ export default function KitchenPanel({ identity, locale, onConnectionChange }: {
 
   return <section className="kitchenBoard" aria-label={locale === 'vi' ? 'Màn hình bếp' : 'Kitchen display'}>
     <div className={`kitchenSync ${online ? 'isOnline' : 'isOffline'}`} role="status"><strong>{online ? t.online : t.offline}</strong><span>{!online && t.offlineHint}</span><span>{synchronizing ? t.syncing : pendingCount ? `${pendingCount} ${t.pending}` : t.synced}</span><button className="secondary" disabled={synchronizing} onClick={() => void synchronize()}>{t.retry}</button></div>
-    {lastSync && <p className="kitchenLastSync">{t.lastSync}: {new Date(lastSync).toLocaleString(locale)}</p>}
+    {lastSync && <p className="kitchenLastSync">{t.lastSync}: {formatDateTime(lastSync)}</p>}
     {sessionExpired && <p className="error" role="alert">{t.session}</p>}{storageError && <p className="error" role="alert">{t.storage}</p>}
     {unresolved.length > 0 && <section className="kitchenConflicts" aria-label={t.conflict}><h2>{t.conflict} · {unresolved.length}</h2>{unresolved.map(command => <article key={command.commandId}><strong>{command.action} · #{command.orderId.slice(0, 8)}</strong><p>{command.code ?? t.expected} · {command.status === 'BLOCKED' ? t.blocked : command.status === 'REJECTED' ? t.rejected : t.expected}</p><button className="secondary" onClick={() => void acknowledgeOrder(command.orderId)}>{t.review}</button></article>)}</section>}
-    <div className="kitchenTickets">{visibleOrders.map(order => <article className="kitchenTicket" key={order.id}><header><strong>#{order.id.slice(0, 8)}</strong><time>{new Date(order.createdAt).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })}</time></header>{order.items.filter(item => item.status !== 'HANDED_OFF' && item.status !== 'CANCELLED').map(item => {
+    <div className="kitchenTickets">{visibleOrders.map(order => <article className="kitchenTicket" key={order.id}><header><strong>#{order.id.slice(0, 8)}</strong><time>{formatDateTime(order.createdAt)}</time></header>{order.items.filter(item => item.status !== 'HANDED_OFF' && item.status !== 'CANCELLED').map(item => {
       const station = order.tickets.find(ticket => ticket.id === item.ticketId)?.station.name ?? '';
       const pendingCommand = commands.find(command => command.itemId === item.id && ['PENDING', 'SENDING'].includes(command.status));
       return <div className="kitchenTicketItem" key={item.id}><div><h3>{item.name}</h3><p>{station} · {itemLabel(item.status, locale === 'vi')}</p>{item.preparationNote && <p className="kitchenNote">{item.preparationNote}</p>}{pendingCommand && <small>{t.queued}</small>}</div><div className="kitchenTicketActions">{item.status === 'PENDING' && <button disabled={enqueuingItems.includes(item.id)} onClick={() => void queue(order, item.id, 'START')}>{t.start}</button>}{item.status === 'PREPARING' && <button disabled={enqueuingItems.includes(item.id)} onClick={() => void queue(order, item.id, 'READY')}>{t.ready}</button>}</div></div>;

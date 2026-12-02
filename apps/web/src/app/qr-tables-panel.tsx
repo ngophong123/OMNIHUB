@@ -1,5 +1,6 @@
 'use client';
 import { useCallback, useEffect, useState } from 'react';
+import { formatDateTime } from '../lib/format';
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000';
 type Session = { id: string; createdAt: string; expiresAt: string; _count: { orders: number } };
@@ -201,7 +202,7 @@ export default function QrTablesPanel({ locale }: { locale: 'vi'|'en' }) {
                 <strong>{t.sessions}</strong>
                 {table.sessions.map(session => (
                   <div key={session.id}>
-                    <span>{new Date(session.createdAt).toLocaleString(locale === 'vi' ? 'vi-VN' : 'en-US')} · {session._count.orders} {t.orders}</span>
+                    <span>{formatDateTime(session.createdAt)} · {session._count.orders} {t.orders}</span>
                     <button className="textButton" disabled={busy} onClick={() => void close(session)}>{t.close}</button>
                   </div>
                 ))}
